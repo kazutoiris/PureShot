@@ -1,88 +1,199 @@
 package io.kazutoiris.pure.shot;
 
 import android.os.Build;
+import android.os.Handler;
+import android.os.Looper;
+import android.util.Log;
 import android.util.SparseIntArray;
+import android.view.SurfaceControl;
 import android.view.WindowManager;
 
 import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
+import java.lang.reflect.Method;
 import java.util.Objects;
+import java.util.concurrent.atomic.AtomicBoolean;
 
-import de.robv.android.xposed.IXposedHookLoadPackage;
-import de.robv.android.xposed.XC_MethodHook;
-import de.robv.android.xposed.XposedBridge;
-import de.robv.android.xposed.XposedHelpers;
-import de.robv.android.xposed.callbacks.XC_LoadPackage;
+import io.kazutoiris.pure.shot.hook.Reflect;
 
+/**
+ * libxposed API 102 entry point.
+ *
+ * <p>The module is scoped to {@code system} and only initializes inside system_server. Hooks are
+ * installed from {@link #onSystemServerStarting} and never throw into the system process.
+ */
+public class XposedModule extends io.github.libxposed.api.XposedModule {
 
-public class XposedModule implements IXposedHookLoadPackage {
+	private static final String TAG = "PureShot";
 
+	private final AtomicBoolean windowFailureLogged = new AtomicBoolean();
+	private final Handler handler = new Handler(Looper.getMainLooper());
+	private volatile boolean initialized;
+	private volatile Method setSkipScreenshot;
 
 	@Override
-	public void handleLoadPackage(XC_LoadPackage.LoadPackageParam lpparam) throws ClassNotFoundException {
-		if (!lpparam.isFirstApplication) return;
+	public void onModuleLoaded(ModuleLoadedParam param) {
+		log(Log.INFO, TAG, "loaded in " + param.getProcessName()
+				+ " (systemServer=" + param.isSystemServer() + ")"
+				+ ", API " + getApiVersion()
+				+ ", framework " + getFrameworkName() + " " + getFrameworkVersion()
+				+ ", properties=0x" + Long.toHexString(getFrameworkProperties())
+				+ ", classLoader=" + getClass().getClassLoader()
+				+ ", SDK=" + Build.VERSION.SDK_INT);
+	}
 
-		ClassLoader classLoader = lpparam.classLoader;
+	@Override
+	public void onSystemServerStarting(SystemServerStartingParam param) {
+		initializeSystemServer(param.getClassLoader());
+	}
 
-		if (Objects.equals(lpparam.packageName, "android")) {
-			if (android.os.Build.VERSION.SDK_INT <= Build.VERSION_CODES.BAKLAVA) {
-				Class<?> hookClass = XposedHelpers.findClassIfExists(android.view.SurfaceControl.class.getCanonicalName(), classLoader);
-				for (Constructor<?> constructor : hookClass.getDeclaredConstructors()) {
-					// private SurfaceControl(SurfaceSession session, String name, int w, int h, int format, int flags,
-					//         SurfaceControl parent, SparseIntArray metadata, WeakReference<View> localOwnerView,
-					//         String callsite)
-					if (constructor.getParameterCount() == 10) {
-						XposedBridge.hookMethod(constructor, new XC_MethodHook() {
-							@Override
-							protected void beforeHookedMethod(MethodHookParam param) throws Throwable {
-								super.beforeHookedMethod(param);
-								String callsite = (String) param.args[9];
-								if (!Objects.equals(callsite, "WindowSurfaceController")) {
-									return;
-								}
-								SparseIntArray metadata = (SparseIntArray) param.args[7];
-								int windowType = metadata.get(2, -1);
-								if (windowType < WindowManager.LayoutParams.FIRST_SYSTEM_WINDOW || windowType == WindowManager.LayoutParams.TYPE_WALLPAPER) {
-									return;
-								}
-								if (android.os.Build.VERSION.SDK_INT <= android.os.Build.VERSION_CODES.S) {
-									metadata.put(2, 441731);
-								} else {
-									int flags = (int) param.args[5];
-									flags |= 1 << 6;
-									param.args[5] = flags;
-								}
-							}
-						});
-					}
+	private synchronized void initializeSystemServer(ClassLoader classLoader) {
+		if (initialized) {
+			log(Log.WARN, TAG, "system_server hooks already initialized");
+			return;
+		}
+		initialized = true;
+
+		log(Log.INFO, TAG, "initializing system_server hooks, SDK=" + Build.VERSION.SDK_INT);
+		try {
+			Class<?> transactionClass = Reflect.findClass(
+					"android.view.SurfaceControl$Transaction", classLoader);
+			setSkipScreenshot = Reflect.findMethod(transactionClass, "setSkipScreenshot",
+					SurfaceControl.class, boolean.class);
+			if (setSkipScreenshot == null) {
+				log(Log.ERROR, TAG, "SurfaceControl.Transaction#setSkipScreenshot unavailable");
+				return;
+			}
+
+			if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.BAKLAVA) {
+				boolean hooked = hookSurfaceControlConstructor(classLoader);
+				if (!hooked && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+					// API 35-36 fallback when the private constructor path disappears.
+					hookWindowState(classLoader);
 				}
 			} else {
-				// Android 17+ (flag com.android.window.flags.use_client_surface): the client creates
-				// its own buffer surface, so WindowStateAnimator.createSurfaceLocked() returns early and
-				// the "WindowSurfaceController" callsite above never fires. Mark the server-owned
-				// WindowState container surface instead; SKIP_SCREENSHOT is inherited by its children.
-				Class<?> windowStateClass = XposedHelpers.findClassIfExists("com.android.server.wm.WindowState", classLoader);
-				if (windowStateClass != null) {
-					XposedHelpers.findAndHookMethod(windowStateClass, "setInitialSurfaceControlProperties", android.view.SurfaceControl.Builder.class,
-							new XC_MethodHook() {
-								@Override
-								protected void afterHookedMethod(MethodHookParam param) throws Throwable {
-									super.afterHookedMethod(param);
-									WindowManager.LayoutParams attrs = (WindowManager.LayoutParams) XposedHelpers.getObjectField(param.thisObject, "mAttrs");
-									int windowType = attrs.type;
-									if (windowType < WindowManager.LayoutParams.FIRST_SYSTEM_WINDOW || windowType == WindowManager.LayoutParams.TYPE_WALLPAPER) {
-										return;
-									}
-									android.view.SurfaceControl surfaceControl = (android.view.SurfaceControl) XposedHelpers.getObjectField(param.thisObject, "mSurfaceControl");
-									if (surfaceControl == null) {
-										return;
-									}
-									Object t = XposedHelpers.callMethod(param.thisObject, "getPendingTransaction");
-									XposedHelpers.callMethod(t, "setSkipScreenshot", surfaceControl, true);
+				// API 37+ (use_client_surface): the client owns its buffer surface, so mark the
+				// server-owned WindowState container surface instead.
+				hookWindowState(classLoader);
+			}
+		} catch (Throwable t) {
+			log(Log.ERROR, TAG, "failed to install system_server hooks", t);
+		}
+	}
+
+	private boolean hookSurfaceControlConstructor(ClassLoader classLoader) {
+		Class<?> surfaceControlClass = Reflect.findClass("android.view.SurfaceControl", classLoader);
+		if (surfaceControlClass == null) {
+			return false;
+		}
+		for (Constructor<?> constructor : surfaceControlClass.getDeclaredConstructors()) {
+			if (constructor.getParameterCount() != 10) {
+				continue;
+			}
+			hook(constructor)
+					.setExceptionMode(ExceptionMode.PROTECTIVE)
+					.intercept(chain -> {
+						Object[] args = chain.getArgs().toArray();
+						Object result = chain.proceed(args);
+						try {
+							String callsite = args[9] instanceof String ? (String) args[9] : null;
+							if (Objects.equals(callsite, "WindowSurfaceController")) {
+								SparseIntArray metadata = args[7] instanceof SparseIntArray
+										? (SparseIntArray) args[7] : null;
+								int windowType = metadata != null ? metadata.get(2, -1) : -1;
+								Object thisObject = chain.getThisObject();
+								if (thisObject instanceof SurfaceControl
+										&& isSystemWindow(windowType)) {
+									requestSkipScreenshot((SurfaceControl) thisObject);
 								}
 							}
-					);
+						} catch (Throwable t) {
+							logWindowFailure(t);
+						}
+						return result;
+					});
+			log(Log.INFO, TAG, "hooked SurfaceControl 10-arg constructor");
+			return true;
+		}
+		log(Log.WARN, TAG, "SurfaceControl 10-arg constructor not found");
+		return false;
+	}
+
+	private void hookWindowState(ClassLoader classLoader) {
+		Class<?> windowStateClass = Reflect.findClass("com.android.server.wm.WindowState", classLoader);
+		if (windowStateClass == null) {
+			return;
+		}
+		Method target = Reflect.findMethod(windowStateClass, "setInitialSurfaceControlProperties",
+				SurfaceControl.Builder.class);
+		Field attrsField = Reflect.findField(windowStateClass, "mAttrs");
+		Field surfaceField = Reflect.findField(windowStateClass, "mSurfaceControl");
+		if (target == null || attrsField == null || surfaceField == null) {
+			log(Log.WARN, TAG, "WindowState hook prerequisites missing");
+			return;
+		}
+
+		hook(target)
+				.setExceptionMode(ExceptionMode.PROTECTIVE)
+				.intercept(chain -> {
+					Object result = chain.proceed();
+					try {
+						Object thisObject = chain.getThisObject();
+						Object attrsObject = Reflect.get(attrsField, thisObject);
+						if (attrsObject instanceof WindowManager.LayoutParams) {
+							int windowType = ((WindowManager.LayoutParams) attrsObject).type;
+							if (isSystemWindow(windowType)) {
+								Object surfaceObject = Reflect.get(surfaceField, thisObject);
+								if (surfaceObject instanceof SurfaceControl) {
+									requestSkipScreenshot((SurfaceControl) surfaceObject);
+								}
+							}
+						}
+					} catch (Throwable t) {
+						logWindowFailure(t);
+					}
+					return result;
+				});
+		log(Log.INFO, TAG, "hooked WindowState#setInitialSurfaceControlProperties");
+	}
+
+	private static boolean isSystemWindow(int windowType) {
+		return windowType >= WindowManager.LayoutParams.FIRST_SYSTEM_WINDOW
+				&& windowType != WindowManager.LayoutParams.TYPE_WALLPAPER;
+	}
+
+	private void requestSkipScreenshot(SurfaceControl surface) {
+		Method setter = setSkipScreenshot;
+		if (setter == null) {
+			return;
+		}
+		// SurfaceFlinger calls are posted to the system_server main looper and never run while
+		// WindowManager holds its lock during surface creation.
+		handler.post(() -> applySkipScreenshot(surface, setter));
+	}
+
+	private void applySkipScreenshot(SurfaceControl surface, Method setter) {
+		SurfaceControl.Transaction transaction = null;
+		try {
+			transaction = new SurfaceControl.Transaction();
+			setter.invoke(transaction, surface, true);
+			transaction.apply();
+		} catch (Throwable t) {
+			logWindowFailure(t);
+		} finally {
+			if (transaction != null) {
+				try {
+					transaction.close();
+				} catch (Throwable ignored) {
+					// Nothing useful to do here.
 				}
 			}
+		}
+	}
+
+	private void logWindowFailure(Throwable t) {
+		if (windowFailureLogged.compareAndSet(false, true)) {
+			log(Log.ERROR, TAG, "failed to apply SKIP_SCREENSHOT", t);
 		}
 	}
 }

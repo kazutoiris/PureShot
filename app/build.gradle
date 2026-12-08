@@ -3,12 +3,12 @@ plugins {
 }
 
 android {
-    compileSdkVersion 36
+    compileSdkVersion 37
     buildToolsVersion "36.0.0"
 
     defaultConfig {
         applicationId "io.kazutoiris.pure.shot"
-        minSdk 29
+        minSdk 31
         targetSdkVersion 36
         versionCode 4
         versionName '4.0'
@@ -23,6 +23,13 @@ android {
         }
     }
     compileOptions {
+        sourceCompatibility JavaVersion.VERSION_17
+        targetCompatibility JavaVersion.VERSION_17
+    }
+    packaging {
+        resources {
+            merges += 'META-INF/xposed/*'
+        }
     }
     namespace 'io.kazutoiris.pure.shot'
 }
@@ -31,7 +38,7 @@ dependencies {
 
     implementation 'androidx.appcompat:appcompat:1.6.1'
     implementation 'com.google.android.material:material:1.10.0'
-    compileOnly 'de.robv.android.xposed:api:82'
+    compileOnly 'io.github.libxposed:api:102.0.0'
     testImplementation 'junit:junit:4.13.2'
     androidTestImplementation 'androidx.test.ext:junit:1.1.5'
     androidTestImplementation 'androidx.test.espresso:espresso-core:3.5.1'
