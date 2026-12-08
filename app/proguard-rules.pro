@@ -1,21 +1,16 @@
-# Add project specific ProGuard rules here.
-# You can control the set of applied configuration files using the
-# proguardFiles setting in build.gradle.
-#
-# For more details, see
-#   http://developer.android.com/guide/developing/tools/proguard.html
+# PureShot / libxposed API 102
+-dontwarn io.github.libxposed.**
 
-# If your project uses WebView with JS, uncomment the following
-# and specify the fully qualified class name to the JavaScript interface
-# class:
-#-keepclassmembers class fqcn.of.javascript.interface.for.webview {
-#   public *;
-#}
+# The Kotlin entry class is referenced by META-INF/xposed/java_init.list.
+# R8 may rename it, but the resource file is rewritten to match.
+-adaptresourcefilecontents META-INF/xposed/java_init.list
+-keep,allowoptimization,allowobfuscation public class * extends io.github.libxposed.api.XposedModule {
+    public <init>();
+}
 
-# Uncomment this to preserve the line number information for
-# debugging stack traces.
-#-keepattributes SourceFile,LineNumberTable
-
-# If you keep the line number information, uncomment this to
-# hide the original source file name.
-#-renamesourcefileattribute SourceFile
+# Kept stable for policy JSON / reflection used by later phases.
+-keep class io.kazutoiris.pure.shot.hook.Feature { *; }
+-keep class io.kazutoiris.pure.shot.hook.Override { *; }
+-keep class io.kazutoiris.pure.shot.hook.AppPolicy { *; }
+-keep class io.kazutoiris.pure.shot.hook.PerAppConfig { *; }
+-keep class io.kazutoiris.pure.shot.PrefKeys { *; }
